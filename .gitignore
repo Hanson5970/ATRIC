@@ -1,0 +1,27 @@
+# 1. 模型权重和检查点
+checkpoints/
+*.pth
+*.pt
+*.h5
+*.onnx
+
+# 2. 数据集和临时数据
+datasets/
+data/
+temp_data/
+
+# 3. 结果与输出（日志、图片等）
+results/
+vis_output/
+*.png
+*.jpg
+*.log
+
+# 4. Python 缓存
+__pycache__/
+*.pyc
+.DS_Store
+
+# 5. 编辑器配置文件
+.vscode/
+.idea/
