@@ -23,9 +23,23 @@ def build_model(device):
 
 
 def cifar10(args, train):
+    root = args.data_root
+    transform = transforms.ToTensor()
+    if not (root / "cifar-10-batches-py").is_dir() and (
+        (root / "train").is_dir() or (root / "test").is_dir()
+    ):
+        split_root = root / ("train" if train else "test")
+        dataset = datasets.ImageFolder(root=str(split_root), transform=transform)
+        expected_classes = [
+            "airplane", "automobile", "bird", "cat", "deer",
+            "dog", "frog", "horse", "ship", "truck",
+        ]
+        if dataset.classes != expected_classes:
+            raise ValueError(f"{split_root} 的类别目录应为 {expected_classes}，实际为 {dataset.classes}")
+        return dataset
+
     return datasets.CIFAR10(
-        root=str(args.data_root), train=train, transform=transforms.ToTensor(),
-        download=args.download,
+        root=str(root), train=train, transform=transform, download=args.download,
     )
 
 

@@ -9,6 +9,8 @@ PyYAML 和 torchattacks 3.5.1。请在运行训练的 Python 环境中安装依�
 
 在仓库根目录运行以下命令。数据已下载时可去掉第一条命令的 `--download`。
 `--data-root` 指向包含 `cifar-10-batches-py` 的目录，默认是 `data`。
+如果数据以 `train/<类别>/` 和 `test/<类别>/` 存放，所有命令都加上指向这两个目录的
+父目录的参数，例如 `--data-root data/cifar10`，并省略 `--download`。
 
 ```powershell
 python robust_cifar10.py train --method clean --download --output results/cifar10_clean
