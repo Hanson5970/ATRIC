@@ -22,10 +22,11 @@ class AngleSimpleLinear(nn.Module):
         return cos_theta.clamp(-1, 1)
         
 class xception_net(nn.Module):
-    def __init__(self, num_classes=2):
+    def __init__(self, num_classes=2, backbone_pretrained=True):
         super().__init__()
         self.xception_rgb = TransferModel(
-            'xception', dropout=0.5, inc=3, return_fea=True)
+            'xception', dropout=0.5, inc=3, return_fea=True,
+            backbone_pretrained=backbone_pretrained)
         self.fc = AngleSimpleLinear(2048, num_classes)
     def feature_map(self, x):
         x = self.xception_rgb.model.fea_part1_0(x)
@@ -590,7 +591,7 @@ class TransferModel(nn.Module):
     """
 
     def __init__(self, modelchoice, num_out_classes=2, dropout=0.0,
-                 weight_norm=False, return_fea=False, inc=3):
+                 weight_norm=False, return_fea=False, inc=3, backbone_pretrained=True):
         super(TransferModel, self).__init__()
         self.modelchoice = modelchoice
         self.return_fea = return_fea
@@ -615,7 +616,8 @@ class TransferModel(nn.Module):
                     del model.fc
                 return model
 
-            self.model = return_pytorch04_xception()
+            # 分类基线可从头训练，原检测入口仍使用原有的预训练默认值。
+            self.model = return_pytorch04_xception(pretrained=backbone_pretrained)
             # Replace fc
             num_ftrs = self.model.last_linear.in_features
             if not dropout:
