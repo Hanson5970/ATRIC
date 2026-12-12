@@ -2,7 +2,7 @@
 
 ## CIFAR-10 鲁棒分类基线
 
-`robust_cifar10.py` 使用 CIFAR-10 原始的 10 类标签和 32×32 RGB 图像。三种训练方式共用
+`robust_cifar10.py` 使用 CIFAR-10 原始的 10 类标签和 32×32 RGB 图像。各训练方式共用
 从头初始化的 Xception、十分类交叉熵和固定的数据划分。默认从官方训练集划出 5000 张作验证，
 官方测试集只用于最终评估。新入口需要 PyTorch 1.13 或更新版本、匹配的 torchvision、
 PyYAML 和 torchattacks 3.5.1。请在运行训练的 Python 环境中安装依赖。
@@ -36,6 +36,35 @@ python robust_cifar10.py evaluate --checkpoint results/cifar10_pgd/best.pt
   默认分别为 `4`、`2`、`20`，前两项以 `1/255` 为单位。改动 `--val-size`、
   `--split-seed` 或 `--eps` 时，分布拟合与训练须使用对应设置。运行目录用不同的
   `--output` 区分，防止覆盖已有结果。
+
+### 等量 PGD 样本的混合训练
+
+这组实验检验 PFD 样本能否补充在线 PGD 对抗训练。每个训练批次都对其中一半的图像
+生成 PGD 样本。相同种子、数据和批大小下，两组在每个批次挑选相同的原图生成 PGD。
+如果批大小为奇数，PGD 样本数向下取整。
+
+| 训练模式 | 第一部分 | 剩余图像 |
+|---|---|---|
+| `pgd-clean` | 在线 PGD | 干净图像 |
+| `pgd-pfd` | 在线 PGD | 从已有 PFD 分布采样增强 |
+
+```powershell
+python robust_cifar10.py train --method pgd-clean --output results/cifar10_pgd_clean
+python robust_cifar10.py train --method pgd-pfd --distribution results/cifar10_fgsm_distribution.pt --output results/cifar10_pgd_pfd
+
+python robust_cifar10.py evaluate --checkpoint results/cifar10_pgd_clean/best.pt --autoattack
+python robust_cifar10.py evaluate --checkpoint results/cifar10_pgd_pfd/best.pt --autoattack
+python robust_cifar10.py evaluate --checkpoint results/cifar10_pgd/best.pt --autoattack
+```
+
+- 两组使用相同的 `--seed`、`--split-seed`、`--val-size`、`--batch-size`、`--epochs`
+  和 PGD 参数。使用目录版 CIFAR-10 时，每条命令都加相同的 `--data-root`。
+- `pgd-pfd` 可复用上一轮的分布文件，前提是扰动预算和训练集划分相同。这一组沿用当前
+  PFD 分布采样实现，仍未加入显著性掩膜。
+- `--autoattack` 在最终测试时增加 torchattacks 的 AutoAttack standard（APGD-CE、
+  APGD-T、FAB-T 和 Square）鲁棒准确率。模型仍按验证集 PGD 鲁棒准确率选权重。
+  比较各组时，测试的预算、批大小与种子也应一致。整批 `pgd` 是性能参照，
+  `pgd-clean` 是检验 PFD 增益的直接对照。
 
 ## Get Started
 Our codebase accesses the datasets from `./data/` and checkpoints from `./results/checkpoints/` by default.

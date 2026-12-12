@@ -2,16 +2,21 @@
 
 import argparse
 import csv
+from functools import partial
 from pathlib import Path
 
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, Subset
-from torchattacks import FGSM, PGD
+from torchattacks import AutoAttack, FGSM, PGD
 from torchvision import datasets, transforms
 
 from adv_generator.pfd_cifar10 import PFDSampler
 from networks.xception_net import xception_net
+
+
+MIXED_METHODS = ("pgd-clean", "pgd-pfd")
+PFD_METHODS = ("pfd", "pgd-pfd")
 
 
 def build_model(device):
@@ -63,13 +68,24 @@ def pgd(model, args, steps):
     )
 
 
-def train_epoch(model, loader, optimizer, criterion, perturb, fraction, device):
+def train_epoch(
+    model, loader, optimizer, criterion, perturb, fraction, device, *,
+    split_generator=None, complement=None,
+):
     model.train()
     loss_sum = 0.0
     count = 0
     for images, labels in loader:
         images, labels = images.to(device), labels.to(device)
-        if perturb is not None:
+        if split_generator is not None:
+            # 两组共用独立的分组随机数，固定每批 PGD 数量及原图索引。
+            order = torch.randperm(len(images), generator=split_generator).to(device)
+            pgd_indices = order[:len(images) // 2]
+            other_indices = order[len(images) // 2:]
+            images[pgd_indices] = perturb(images[pgd_indices], labels[pgd_indices])
+            if complement is not None:
+                images[other_indices] = complement(images[other_indices])
+        elif perturb is not None:
             selected = torch.rand(len(images), device=device) < fraction
             if selected.any():
                 images[selected] = perturb(images[selected], labels[selected])
@@ -83,12 +99,22 @@ def train_epoch(model, loader, optimizer, criterion, perturb, fraction, device):
     return loss_sum / count
 
 
-def evaluate(model, loader, args, device):
+def evaluate(model, loader, args, device, *, autoattack=False):
     model.eval()
     attacks = {
         "fgsm_robust_acc": FGSM(model, eps=args.eps / 255),
         "pgd_robust_acc": pgd(model, args, args.eval_pgd_steps),
     }
+    if autoattack:
+        held_out = AutoAttack(model, norm="Linf", eps=args.eps / 255, version="standard",
+                              n_classes=10, seed=args.seed)
+
+        def run_held_out(images, labels):
+            # AutoAttack 内部会重置随机种子，隔离其状态以保持后续批次的 PGD 结果可比。
+            with torch.random.fork_rng(devices=[images.device] if images.is_cuda else []):
+                return held_out(images, labels)
+
+        attacks["autoattack_robust_acc"] = run_held_out
     correct = dict.fromkeys(("clean_acc", *attacks), 0)
     count = 0
     for images, labels in loader:
@@ -165,10 +191,14 @@ def train(args, device):
     model = build_model(device)
     perturb = None
     fraction = 0.0
-    if args.method == "pgd":
+    split_generator = None
+    complement = None
+    if args.method in ("pgd", *MIXED_METHODS):
         perturb = pgd(model, args, args.train_pgd_steps)
         fraction = 1.0
-    elif args.method == "pfd":
+    if args.method in MIXED_METHODS:
+        split_generator = torch.Generator().manual_seed(args.seed)
+    if args.method in PFD_METHODS:
         distribution = torch.load(args.distribution, map_location="cpu", weights_only=True)
         if distribution.get("task") != "pfd-cifar10-signed":
             raise ValueError("请使用 fit-distribution 生成的有符号 CIFAR-10 分布文件")
@@ -176,8 +206,13 @@ def train(args, device):
             if distribution[key] != getattr(args, key):
                 raise ValueError(f"分布文件的 {key} 与本次训练配置不一致")
         sampler = PFDSampler(distribution, device)
-        perturb = lambda images, labels: sampler(images, args.eps / 255)
-        fraction = 0.5  # CIFAR-10 DIS 对每张训练图独立以 0.5 的概率添加伪扰动。
+        if args.method == "pfd":
+            perturb = lambda images, labels: sampler(images, args.eps / 255)
+            fraction = 0.5  # 沿用 CIFAR-10 DIS 的逐图随机替换。
+        else:
+            # PFD 的随机采样与在线 PGD 的随机起点使用不同的随机数流。
+            pfd_generator = torch.Generator(device=device).manual_seed(args.seed)
+            complement = partial(sampler, eps=args.eps / 255, generator=pfd_generator)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=5e-6)
     criterion = nn.CrossEntropyLoss()
@@ -191,7 +226,10 @@ def train(args, device):
         ])
         writer.writeheader()
         for epoch in range(1, args.epochs + 1):
-            loss = train_epoch(model, train_loader, optimizer, criterion, perturb, fraction, device)
+            loss = train_epoch(
+                model, train_loader, optimizer, criterion, perturb, fraction, device,
+                split_generator=split_generator, complement=complement,
+            )
             metrics = evaluate(model, val_loader, args, device)
             writer.writerow({"epoch": epoch, "train_loss": loss, **metrics})
             log.flush()
@@ -226,7 +264,7 @@ def parse_args():
     commands = parser.add_subparsers(dest="command", required=True)
 
     train_parser = commands.add_parser("train", parents=[common, evaluation])
-    train_parser.add_argument("--method", choices=["clean", "pgd", "pfd"], required=True)
+    train_parser.add_argument("--method", choices=("clean", "pgd", "pfd", *MIXED_METHODS), required=True)
     train_parser.add_argument("--output", type=Path, required=True)
     train_parser.add_argument("--distribution", type=Path)
     train_parser.add_argument("--epochs", type=int, default=10)
@@ -242,6 +280,8 @@ def parse_args():
 
     test_parser = commands.add_parser("evaluate", parents=[common, evaluation])
     test_parser.add_argument("--checkpoint", type=Path, required=True)
+    test_parser.add_argument("--autoattack", action="store_true",
+                             help="在官方测试集额外评估 AutoAttack standard")
 
     args = parser.parse_args()
     if args.batch_size < 1 or args.workers < 0 or not 0 < args.eps <= 255:
@@ -253,8 +293,8 @@ def parse_args():
     if args.command == "train":
         if args.epochs < 1 or args.train_pgd_steps < 1 or not args.lr > 0:
             parser.error("要求 epochs ≥ 1、train-pgd-steps ≥ 1、lr > 0")
-        if args.method == "pfd" and args.distribution is None:
-            parser.error("PFD 训练需要 --distribution，先执行 fit-distribution")
+        if args.method in PFD_METHODS and args.distribution is None:
+            parser.error(f"{args.method} 需要 --distribution，先执行 fit-distribution")
     return args
 
 
@@ -268,7 +308,8 @@ def main():
         fit_distribution(args, device)
     else:
         model, state = load_classifier(args.checkpoint, device)
-        metrics = evaluate(model, make_loader(cifar10(args, train=False), args), args, device)
+        metrics = evaluate(model, make_loader(cifar10(args, train=False), args), args, device,
+                           autoattack=args.autoattack)
         print(f"CIFAR-10 test | {state['settings']['method']} | epoch {state['epoch']} | "
               f"L∞ {args.eps:g}/255 | PGD {args.eval_pgd_steps} steps, alpha {args.pgd_alpha:g}/255")
         for name, value in metrics.items():

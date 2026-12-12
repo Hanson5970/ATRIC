@@ -22,21 +22,21 @@ class PFDSampler:
         self.dimension = self.mean.numel()
 
     @torch.no_grad()
-    def __call__(self, images, eps):
+    def __call__(self, images, eps, *, generator=None):
         n = len(images)
         d = self.dimension
-        mean_scale = torch.empty((), device=self.device).uniform_(-3.0, 3.0)
-        perturbed_mean = self.mean + mean_scale * torch.randn(d, device=self.device)
-        cov_scale = torch.empty((), device=self.device).uniform_(0.0, 0.005)
-        cov_noise = torch.randn(d, d, device=self.device)
+        mean_scale = torch.empty((), device=self.device).uniform_(-3.0, 3.0, generator=generator)
+        perturbed_mean = self.mean + mean_scale * torch.randn(d, device=self.device, generator=generator)
+        cov_scale = torch.empty((), device=self.device).uniform_(0.0, 0.005, generator=generator)
+        cov_noise = torch.randn(d, d, device=self.device, generator=generator)
 
         # 独立高斯项相加，得到 BᵀB + 0.0001 I + β GGᵀ 的协方差。
         # 这与直接构造该协方差后采样等价，且避免每个批次做矩阵分解。
-        noise = torch.randn(n, len(self.factor), device=self.device) @ self.factor
-        noise += math.sqrt(0.0001) * torch.randn(n, d, device=self.device)
-        noise += cov_scale.sqrt() * (torch.randn(n, d, device=self.device) @ cov_noise.T)
+        noise = torch.randn(n, len(self.factor), device=self.device, generator=generator) @ self.factor
+        noise += math.sqrt(0.0001) * torch.randn(n, d, device=self.device, generator=generator)
+        noise += cov_scale.sqrt() * (torch.randn(n, d, device=self.device, generator=generator) @ cov_noise.T)
         noise += perturbed_mean
-        noise *= torch.randint(-1, 2, noise.shape, device=self.device)
+        noise *= torch.randint(-1, 2, noise.shape, device=self.device, generator=generator)
 
         # 保留负扰动，避免旧路径转换成 uint8 时发生回绕。
         delta = noise.reshape_as(images).div_(255).clamp_(-eps, eps)
