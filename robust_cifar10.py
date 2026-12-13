@@ -17,6 +17,27 @@ from networks.xception_net import xception_net
 
 MIXED_METHODS = ("pgd-clean", "pgd-pfd")
 PFD_METHODS = ("pfd", "pgd-pfd")
+CIFAR10_CLASSES = (
+    "airplane", "automobile", "bird", "cat", "deer",
+    "dog", "frog", "horse", "ship", "truck",
+)
+
+
+class Cifar10ImageFolder(datasets.ImageFolder):
+    def __init__(self, root, transform, *, ignore_extra_dirs=False):
+        self.ignore_extra_dirs = ignore_extra_dirs
+        super().__init__(root=str(root), transform=transform)
+
+    def find_classes(self, directory):
+        found, _ = super().find_classes(directory)
+        missing = sorted(set(CIFAR10_CLASSES) - set(found))
+        extra = sorted(set(found) - set(CIFAR10_CLASSES))
+        if missing or (extra and not self.ignore_extra_dirs):
+            raise ValueError(f"{directory} 的 CIFAR-10 类别目录不匹配。缺少：{missing}，额外：{extra}")
+        if extra:
+            print(f"忽略 {directory} 下的额外目录：{', '.join(extra)}", flush=True)
+        # 在 ImageFolder 分配标签前限定十类，额外目录不会改变 truck 等类别的索引。
+        return list(CIFAR10_CLASSES), {name: index for index, name in enumerate(CIFAR10_CLASSES)}
 
 
 def build_model(device):
@@ -34,14 +55,10 @@ def cifar10(args, train):
         (root / "train").is_dir() or (root / "test").is_dir()
     ):
         split_root = root / ("train" if train else "test")
-        dataset = datasets.ImageFolder(root=str(split_root), transform=transform)
-        expected_classes = [
-            "airplane", "automobile", "bird", "cat", "deer",
-            "dog", "frog", "horse", "ship", "truck",
-        ]
-        if dataset.classes != expected_classes:
-            raise ValueError(f"{split_root} 的类别目录应为 {expected_classes}，实际为 {dataset.classes}")
-        return dataset
+        return Cifar10ImageFolder(
+            split_root, transform,
+            ignore_extra_dirs=not train and getattr(args, "ignore_extra_class_dirs", False),
+        )
 
     return datasets.CIFAR10(
         root=str(root), train=train, transform=transform, download=args.download,
@@ -282,6 +299,8 @@ def parse_args():
     test_parser.add_argument("--checkpoint", type=Path, required=True)
     test_parser.add_argument("--autoattack", action="store_true",
                              help="在官方测试集额外评估 AutoAttack standard")
+    test_parser.add_argument("--ignore-extra-class-dirs", action="store_true",
+                             help="目录版测试集仅读取 CIFAR-10 的十个类别目录")
 
     args = parser.parse_args()
     if args.batch_size < 1 or args.workers < 0 or not 0 < args.eps <= 255:
@@ -308,7 +327,9 @@ def main():
         fit_distribution(args, device)
     else:
         model, state = load_classifier(args.checkpoint, device)
-        metrics = evaluate(model, make_loader(cifar10(args, train=False), args), args, device,
+        test_data = cifar10(args, train=False)
+        print(f"CIFAR-10 测试样本数：{len(test_data)}", flush=True)
+        metrics = evaluate(model, make_loader(test_data, args), args, device,
                            autoattack=args.autoattack)
         print(f"CIFAR-10 test | {state['settings']['method']} | epoch {state['epoch']} | "
               f"L∞ {args.eps:g}/255 | PGD {args.eval_pgd_steps} steps, alpha {args.pgd_alpha:g}/255")
