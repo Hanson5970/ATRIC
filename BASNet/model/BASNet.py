@@ -102,10 +102,11 @@ class RefUnet(nn.Module):
         return x + residual
 
 class BASNet(nn.Module):
-    def __init__(self,n_channels,n_classes):
+    def __init__(self,n_channels,n_classes, *, pretrained_backbone=True):
         super(BASNet,self).__init__()
 
-        resnet = models.resnet34(pretrained=True)
+        # 加载完整的 BASNet 权重时可以跳过单独下载 ResNet 权重。
+        resnet = models.resnet34(pretrained=True) if pretrained_backbone else models.resnet34()
 
         ## -------------Encoder--------------
 

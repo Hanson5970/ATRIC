@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from collections import Counter
 from functools import partial
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from torch.utils.data import DataLoader, Subset
 from torchattacks import AutoAttack, FGSM, PGD
 from torchvision import datasets, transforms
 
-from adv_generator.pfd_cifar10 import PFDSampler
+from adv_generator.pfd_cifar10 import PFD_VARIANTS, PFDSampler
 from networks.xception_net import xception_net
 
 
@@ -65,6 +66,24 @@ def cifar10(args, train):
     )
 
 
+def audit_data(args):
+    """按与评估相同的类别映射统计图片，不移动或合并额外目录。"""
+    for train, split, expected in ((True, "train", 5000), (False, "test", 1000)):
+        data = cifar10(args, train)
+        counts = Counter(data.targets)
+        print(f"{split} 读取 {len(data)} 张，标准数量 {10 * expected} 张")
+        for index, name in enumerate(CIFAR10_CLASSES):
+            print(f"  {name:12} {counts[index]:5d}  差值 {counts[index] - expected:+d}")
+        if isinstance(data, Cifar10ImageFolder):
+            for folder in sorted(Path(data.root).iterdir()):
+                if folder.is_dir() and folder.name not in CIFAR10_CLASSES:
+                    extra_count = sum(
+                        path.is_file() and path.suffix.lower() in datasets.folder.IMG_EXTENSIONS
+                        for path in folder.rglob("*")
+                    )
+                    print(f"  已排除 {folder} 中的 {extra_count} 张图片")
+
+
 def split_indices(dataset, split_seed, val_size):
     if not 0 < val_size < len(dataset):
         raise ValueError("val-size 必须大于 0 且小于 CIFAR-10 训练集样本数")
@@ -87,7 +106,7 @@ def pgd(model, args, steps):
 
 def train_epoch(
     model, loader, optimizer, criterion, perturb, fraction, device, *,
-    split_generator=None, complement=None,
+    split_generator=None, complement=None, selection_generator=None,
 ):
     model.train()
     loss_sum = 0.0
@@ -103,7 +122,7 @@ def train_epoch(
             if complement is not None:
                 images[other_indices] = complement(images[other_indices])
         elif perturb is not None:
-            selected = torch.rand(len(images), device=device) < fraction
+            selected = torch.rand(len(images), device=device, generator=selection_generator) < fraction
             if selected.any():
                 images[selected] = perturb(images[selected], labels[selected])
         # 无论像素是否扰动，监督信号始终是同一张图的 CIFAR-10 类别。
@@ -198,6 +217,30 @@ def fit_distribution(args, device):
     print(f"已用 {args.samples} 个训练样本估计 FGSM 扰动分布：{args.output}")
 
 
+def build_pfd_sampler(args, device):
+    distribution = torch.load(args.distribution, map_location="cpu", weights_only=True)
+    if distribution.get("task") != "pfd-cifar10-signed":
+        raise ValueError("请使用 fit-distribution 生成的有符号 CIFAR-10 分布文件")
+    for key in ("eps", "split_seed", "val_size"):
+        if distribution[key] != getattr(args, key):
+            raise ValueError(f"分布文件的 {key} 与本次训练配置不一致")
+
+    mask = None
+    if args.pfd_variant == "sparse":
+        from adv_generator.pfd_mask import SparseMask
+
+        # 创建辅助网络时恢复主随机数流，保持与 E1 相同的训练随机起点。
+        with torch.random.fork_rng(devices=[]):
+            reference, state = load_classifier(args.cam_checkpoint, device)
+            settings = state["settings"]
+            if settings["method"] != "clean" or any(
+                settings[key] != getattr(args, key) for key in ("split_seed", "val_size")
+            ):
+                raise ValueError("Grad-CAM 需要同一训练集划分下的 clean 检查点")
+            mask = SparseMask(reference, args.basnet_weights, device)
+    return PFDSampler(distribution, device, variant=args.pfd_variant or "original", spatial_mask=mask)
+
+
 def train(args, device):
     data = cifar10(args, train=True)
     train_indices, val_indices = split_indices(data, args.split_seed, args.val_size)
@@ -209,22 +252,24 @@ def train(args, device):
     perturb = None
     fraction = 0.0
     split_generator = None
+    selection_generator = None
     complement = None
+    sampler = None
     if args.method in ("pgd", *MIXED_METHODS):
         perturb = pgd(model, args, args.train_pgd_steps)
         fraction = 1.0
     if args.method in MIXED_METHODS:
         split_generator = torch.Generator().manual_seed(args.seed)
     if args.method in PFD_METHODS:
-        distribution = torch.load(args.distribution, map_location="cpu", weights_only=True)
-        if distribution.get("task") != "pfd-cifar10-signed":
-            raise ValueError("请使用 fit-distribution 生成的有符号 CIFAR-10 分布文件")
-        for key in ("eps", "split_seed", "val_size"):
-            if distribution[key] != getattr(args, key):
-                raise ValueError(f"分布文件的 {key} 与本次训练配置不一致")
-        sampler = PFDSampler(distribution, device)
+        sampler = build_pfd_sampler(args, device)
+        print(f"PFD 实验组：{sampler.variant}", flush=True)
         if args.method == "pfd":
-            perturb = lambda images, labels: sampler(images, args.eps / 255)
+            # 显式做消融时，独立控制选图与噪声流。旧命令保留原有随机序列。
+            noise_generator = None
+            if args.pfd_variant:
+                selection_generator = torch.Generator(device=device).manual_seed(args.seed + 1)
+                noise_generator = torch.Generator(device=device).manual_seed(args.seed)
+            perturb = lambda images, labels: sampler(images, args.eps / 255, generator=noise_generator)
             fraction = 0.5  # 沿用 CIFAR-10 DIS 的逐图随机替换。
         else:
             # PFD 的随机采样与在线 PGD 的随机起点使用不同的随机数流。
@@ -238,17 +283,29 @@ def train(args, device):
                 for key, value in vars(args).items()}
     best = -1.0
     with (args.output / "metrics.csv").open("w", newline="", encoding="utf-8") as log:
-        writer = csv.DictWriter(log, fieldnames=[
-            "epoch", "train_loss", "clean_acc", "fgsm_robust_acc", "pgd_robust_acc",
-        ])
+        fields = ["epoch", "train_loss", "clean_acc", "fgsm_robust_acc", "pgd_robust_acc"]
+        if sampler is not None:
+            fields.extend(["pfd_variant", *sampler.stats()])
+            if sampler.spatial_mask is not None:
+                fields.extend(sampler.spatial_mask.stats())
+        writer = csv.DictWriter(log, fieldnames=fields)
         writer.writeheader()
         for epoch in range(1, args.epochs + 1):
+            if sampler is not None:
+                sampler.reset_stats()
+                if sampler.spatial_mask is not None:
+                    sampler.spatial_mask.reset_stats()
             loss = train_epoch(
                 model, train_loader, optimizer, criterion, perturb, fraction, device,
-                split_generator=split_generator, complement=complement,
+                split_generator=split_generator, complement=complement, selection_generator=selection_generator,
             )
             metrics = evaluate(model, val_loader, args, device)
-            writer.writerow({"epoch": epoch, "train_loss": loss, **metrics})
+            row = {"epoch": epoch, "train_loss": loss, **metrics}
+            if sampler is not None:
+                row.update(pfd_variant=sampler.variant, **sampler.stats())
+                if sampler.spatial_mask is not None:
+                    row.update(sampler.spatial_mask.stats())
+            writer.writerow(row)
             log.flush()
             print(f"Epoch {epoch:03d} | loss {loss:.4f} | "
                   f"val clean {metrics['clean_acc']:.2%} | FGSM {metrics['fgsm_robust_acc']:.2%} | "
@@ -284,6 +341,9 @@ def parse_args():
     train_parser.add_argument("--method", choices=("clean", "pgd", "pfd", *MIXED_METHODS), required=True)
     train_parser.add_argument("--output", type=Path, required=True)
     train_parser.add_argument("--distribution", type=Path)
+    train_parser.add_argument("--pfd-variant", choices=PFD_VARIANTS, help="PFD 分布采样消融组")
+    train_parser.add_argument("--cam-checkpoint", type=Path, help="sparse 组的干净分类模型")
+    train_parser.add_argument("--basnet-weights", type=Path, help="sparse 组的 BASNet 完整权重")
     train_parser.add_argument("--epochs", type=int, default=10)
     train_parser.add_argument("--lr", type=float, default=2e-4)
     train_parser.add_argument("--split-seed", type=int, default=3407)
@@ -301,8 +361,13 @@ def parse_args():
                              help="在官方测试集额外评估 AutoAttack standard")
     test_parser.add_argument("--ignore-extra-class-dirs", action="store_true",
                              help="目录版测试集仅读取 CIFAR-10 的十个类别目录")
+    audit_parser = commands.add_parser("audit-data", help="核查各类样本数和被排除的测试目录")
+    audit_parser.add_argument("--data-root", type=Path, default=Path("data"))
+    audit_parser.set_defaults(ignore_extra_class_dirs=True, download=False)
 
     args = parser.parse_args()
+    if args.command == "audit-data":
+        return args
     if args.batch_size < 1 or args.workers < 0 or not 0 < args.eps <= 255:
         parser.error("要求 batch-size ≥ 1、workers ≥ 0、0 < eps ≤ 255")
     if args.command in ("train", "evaluate") and (
@@ -314,11 +379,21 @@ def parse_args():
             parser.error("要求 epochs ≥ 1、train-pgd-steps ≥ 1、lr > 0")
         if args.method in PFD_METHODS and args.distribution is None:
             parser.error(f"{args.method} 需要 --distribution，先执行 fit-distribution")
+        if args.pfd_variant and args.method not in PFD_METHODS:
+            parser.error("--pfd-variant 仅适用于 pfd 或 pgd-pfd")
+        if args.pfd_variant == "sparse":
+            if args.cam_checkpoint is None or args.basnet_weights is None:
+                parser.error("sparse 需要 --cam-checkpoint 和 --basnet-weights")
+        elif args.cam_checkpoint is not None or args.basnet_weights is not None:
+            parser.error("掩膜模型参数仅适用于 --pfd-variant sparse")
     return args
 
 
 def main():
     args = parse_args()
+    if args.command == "audit-data":
+        audit_data(args)
+        return
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
     if args.command == "train":
@@ -331,7 +406,10 @@ def main():
         print(f"CIFAR-10 测试样本数：{len(test_data)}", flush=True)
         metrics = evaluate(model, make_loader(test_data, args), args, device,
                            autoattack=args.autoattack)
-        print(f"CIFAR-10 test | {state['settings']['method']} | epoch {state['epoch']} | "
+        method = state["settings"]["method"]
+        if method in PFD_METHODS:
+            method += "/" + (state["settings"].get("pfd_variant") or "original")
+        print(f"CIFAR-10 test | {method} | epoch {state['epoch']} | "
               f"L∞ {args.eps:g}/255 | PGD {args.eval_pgd_steps} steps, alpha {args.pgd_alpha:g}/255")
         for name, value in metrics.items():
             print(f"{name}: {value:.2%}")
