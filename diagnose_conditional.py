@@ -26,7 +26,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path("data/cifar10_official"))
     parser.add_argument("--reference", type=Path, default=Path("results/official_clean/last.pt"),
-                        help="产生参考扰动和混淆向量的冻结模型")
+                        help="生成训练参考图 FGSM 扰动的冻结模型")
+    parser.add_argument("--feature-reference", type=Path,
+                        help="计算参考图与查询图混淆向量的模型，省略时沿用 --reference")
     parser.add_argument("--checkpoints", type=Path, nargs="+", default=[
         Path("results/official_clean/last.pt"), Path("results/official_pgd/best.pt")])
     parser.add_argument("--output", type=Path, default=Path("results/conditional_v1"))
@@ -41,6 +43,7 @@ def parse_args():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.set_defaults(download=False, workers=0)
     args = parser.parse_args()
+    args.feature_reference = args.feature_reference or args.reference
     if not 2 <= args.k < args.per_class:
         parser.error("要求 2 ≤ K < 每类参考数，否则协方差退化或 B、C 参考集合相同")
     if args.batch_size < 1 or args.repeats < 1:
@@ -51,7 +54,7 @@ def parse_args():
         parser.error("评估检查点重复")
     if args.output.exists():
         parser.error("输出目录已存在，请指定新的 --output")
-    for path in [args.reference, *args.checkpoints]:
+    for path in [args.reference, args.feature_reference, *args.checkpoints]:
         if not path.is_file():
             parser.error(f"找不到检查点 {path}")
     return args
@@ -62,14 +65,16 @@ def frozen_model(path, device):
     return model.eval().requires_grad_(False), state["settings"], state["epoch"]
 
 
-def build_bank(model, loader, device, eps):
+def build_bank(model, loader, device, eps, feature_model=None):
     # FGSM 只在训练参考图上计算输入梯度，验证集仅经过前向推理。
+    if feature_model is None:
+        feature_model = model
     attack = FGSM(model, eps=eps)
     batches = []
     for images, labels in loader:
         x = images.to(device)
         with torch.no_grad():
-            logits = model(x).cpu()
+            logits = feature_model(x).cpu()
         delta = (attack(x, labels.to(device)) - x).detach().cpu()
         batches.append((delta, labels, logits))
     return tuple(torch.cat(parts) for parts in zip(*batches))
@@ -173,35 +178,40 @@ def main():
     torch.manual_seed(args.seed)
     reference, cfg, epoch = frozen_model(args.reference, args.device)
     eps = cfg["eps"] / 255
-    targets, epochs = {}, {}
-    for path in args.checkpoints:
-        if path.resolve() == args.reference.resolve():
-            model, settings, number = reference, cfg, epoch
-        else:
-            model, settings, number = frozen_model(path, args.device)
+    # 三种角色可以共享同一份权重。切换混淆向量来源时，不改变 FGSM 的来源。
+    loaded = {args.reference.resolve(): (reference, cfg, epoch)}
+    for path in [args.feature_reference, *args.checkpoints]:
+        if path.resolve() in loaded:
+            continue
+        model, settings, number = frozen_model(path, args.device)
         for key in ("split_seed", "val_size", "eps"):
             if settings[key] != cfg[key]:
                 raise ValueError(f"{path} 的 {key} 与参考模型不一致")
-        targets[path] = (model, None)
-        epochs[str(path)] = number
+        loaded[path.resolve()] = (model, settings, number)
+    feature_model, _, feature_epoch = loaded[args.feature_reference.resolve()]
+    epochs = {str(path): loaded[path.resolve()][2] for path in args.checkpoints}
 
     data = cifar10(args, train=True)
     train, val = split_indices(data, cfg["split_seed"], cfg["val_size"])
     selected = balanced_indices(data.targets, train, args.per_class, args.bank_seed)
     if set(selected).intersection(val):
         raise ValueError("参考集和验证集发生重叠")
-    print(f"参考模型 {args.reference}，训练参考 {len(selected)} 张，验证 {len(val)} 张", flush=True)
+    print(f"扰动来源 {args.reference}，混淆向量来源 {args.feature_reference}，"
+          f"训练参考 {len(selected)} 张，验证 {len(val)} 张", flush=True)
     deltas, bank_labels, bank_logits = build_bank(
-        reference, make_loader(Subset(data, selected), args), args.device, eps)
+        reference, make_loader(Subset(data, selected), args), args.device, eps, feature_model)
     # 两个附加对照也从同一批训练图拟合，不加载上一轮使用不同参考样本的分布文件。
     params = PFDSampler.fit(deltas)
     controls = {name: PFDSampler(params, args.device, variant=name)
                 for name in ("original", "gaussian")}
     bank = deltas.to(args.device)
     images, labels = (torch.cat(parts) for parts in zip(*make_loader(Subset(data, val), args)))
-    query_logits = predict(reference, images, args)
-    for path, (model, _) in targets.items():
-        clean = query_logits if model is reference else predict(model, images, args)
+    # 邻居检索两端必须在同一特征空间。各评估模型仍用自身的原图预测计算 ASR。
+    query_logits = predict(feature_model, images, args)
+    targets = {}
+    for path in args.checkpoints:
+        model = loaded[path.resolve()][0]
+        clean = query_logits if model is feature_model else predict(model, images, args)
         targets[path] = (model, clean)
     q = confusion_vectors(query_logits, labels, args.temperature)
     ref_q = confusion_vectors(bank_logits, bank_labels, args.temperature)
@@ -209,7 +219,8 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=False)
     config = dict(vars(args), split_seed=cfg["split_seed"], val_size=len(val), eps_255=cfg["eps"],
-                  reference_epoch=epoch, target_epochs=epochs, reference_indices=selected)
+                  reference_epoch=epoch, feature_epoch=feature_epoch,
+                  target_epochs=epochs, reference_indices=selected)
     (args.output / "config.json").write_text(json.dumps(config, default=str, indent=2), encoding="utf-8")
     rows, similarities = [], []
     for seed in range(args.seed, args.seed + args.repeats):
