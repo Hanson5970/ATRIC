@@ -1,9 +1,10 @@
-"""CIFAR-10 半批 PGD 训练。默认训练 B1、B2、C1、C2，可选 B2-fixed。"""
+"""CIFAR-10 半批 PGD 训练。默认训练 B1、B2、C1、C2，--feedback 运行模型反馈对照。"""
 
 import argparse
 import csv
 import json
 import math
+import os
 from pathlib import Path
 from time import perf_counter
 
@@ -18,6 +19,8 @@ from robust_cifar10 import (
 
 
 METHODS = ("B1", "B2", "C1", "C2")
+FEEDBACK = ("Clean", "B2-Random", "B2-Hard", "Gaussian-Hard")
+POOL_METHODS = FEEDBACK + ("Gaussian-Random",)
 
 
 class IndexedSubset(Subset):
@@ -42,6 +45,9 @@ def prepare(args, data, teacher):
     deltas, labels, logits = build_bank(teacher, ref_loader, args.device, args.eps / 255)
     refs = torch.tensor(selected)
     class_rows = torch.stack([torch.where(labels == c)[0] for c in range(10)])
+    # 反馈实验只使用随机同类参考，不需要逐张计算训练图的教师近邻。
+    if all(m in POOL_METHODS for m in args.methods):
+        return train, val, (deltas.to(args.device), refs, class_rows, None)
     ref_q = confusion_vectors(logits, labels, args.temperature)
     # 输入沿用基线的 ToTensor，无随机裁剪。固定教师下每张训练图只需检索一次。
     nearest = torch.full((len(data), args.k), -1, dtype=torch.long)
@@ -97,7 +103,10 @@ class MixedBatches:
         else:
             coef = torch.randn(len(x), k, device=x.device, generator=self.draw_rng)
             delta = local_sample(self.deltas[rows], coef, self.args.scale)
-        result = (x + delta.clamp(-eps, eps)).clamp(0, 1)
+        return self.record(x, (x + delta.clamp(-eps, eps)).clamp(0, 1))
+
+    def record(self, x, result):
+        # 只统计实际送给学生训练的另一半图像，Clean 组的扰动为零。
         actual = (result - x).flatten(1) * 255
         self.total += torch.stack([actual.abs().amax(1).sum(), actual.square().mean(1).sqrt().sum()])
         self.count += len(x)
@@ -117,19 +126,77 @@ class MixedBatches:
             yield images, labels
 
 
+@torch.no_grad()
+def select_hard(model, pool, labels, batch_size):
+    """每张图独立选出真类交叉熵最大的候选，不更新 BN 统计量或模型权重。"""
+    n, count = pool.shape[:2]
+    was_training = model.training
+    model.eval()
+    try:
+        # 分块前向，限制显存。候选排列与 repeat_interleave 的标签一一对应。
+        scores = torch.cat([model(z) for z in pool.flatten(0, 1).split(batch_size)])
+        losses = torch.nn.functional.cross_entropy(
+            scores, labels.repeat_interleave(count), reduction="none").view(n, count)
+        return pool[torch.arange(n, device=pool.device), losses.argmax(dim=1)]
+    finally:
+        model.train(was_training)
+
+
+class FeedbackBatches(MixedBatches):
+    """沿用相同的半批 PGD。另半批在原始预算下进行候选筛选。"""
+
+    def __init__(self, args, method, loader, attack, bank, student):
+        super().__init__(args, method, loader, attack, bank)
+        self.student = student
+        # 位置抽样使用独立随机流，B2-Random 和 B2-Hard 可逐批重现相同候选。
+        self.pick_rng = torch.Generator(device=args.device).manual_seed(args.seed + 3)
+        if method.startswith("Gaussian"):
+            self.sigma = self.deltas.square().mean().sqrt()
+
+    @torch.no_grad()
+    def augment(self, x, labels, indices):
+        if self.method == "Clean":
+            return self.record(x, x)
+        k, eps = self.args.k, self.args.eps / 255
+        use_b2 = self.method.startswith("B2")
+        if use_b2:
+            # 每张训练图从同类参考中抽 K 张，排除自身，四个候选共用同一组参考。
+            rows = random_neighbors(self.class_rows, self.refs, labels, indices, k, self.bank_rng)
+            refs = self.deltas[rows.to(x.device)]
+        candidates = []
+        for _ in range(self.args.count):
+            if use_b2:
+                coef = torch.randn(len(x), k, device=x.device, generator=self.draw_rng)
+                delta = local_sample(refs, coef, self.args.scale)
+            else:
+                delta = self.sigma * torch.randn(x.shape, device=x.device, generator=self.draw_rng)
+            candidates.append((x + delta.clamp(-eps, eps)).clamp(0, 1))
+        pool = torch.stack(candidates, dim=1)
+        if self.method.endswith("-Hard"):
+            result = select_hard(self.student, pool, labels.to(x.device), self.args.batch_size)
+        else:
+            pos = torch.randint(self.args.count, (len(x),), device=x.device, generator=self.pick_rng)
+            result = pool[torch.arange(len(x), device=x.device), pos]
+        return self.record(x, result)
+
+
 def train_one(args, method, data, train, val, bank):
     # 每个方法重置初始化、数据顺序、PGD 随机起点，防止前一组消耗随机数。
     torch.manual_seed(args.seed)
     model = build_model(args.device)
     train_loader = make_loader(IndexedSubset(data, train), args, training=True)
     val_loader = make_loader(Subset(data, val), args)
-    batches = MixedBatches(args, method, train_loader, pgd(model, args, args.train_pgd_steps), bank)
+    attack = pgd(model, args, args.train_pgd_steps)
+    if method in POOL_METHODS:
+        batches = FeedbackBatches(args, method, train_loader, attack, bank, model)
+    else:
+        batches = MixedBatches(args, method, train_loader, attack, bank)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=5e-6)
     criterion = torch.nn.CrossEntropyLoss()
     folder = args.output / method
     folder.mkdir()
     settings = json.loads(json.dumps(vars(args), default=str))
-    settings.update(method="pgd-" + method, output=str(folder))
+    settings.update(method="pgd-clean" if method == "Clean" else "pgd-" + method, output=str(folder))
     history = []
     with (folder / "metrics.csv").open("x", encoding="utf-8", newline="") as log:
         for epoch in range(1, args.epochs + 1):
@@ -168,8 +235,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path("data/cifar10_official"))
     parser.add_argument("--reference", type=Path, default=Path("results/official_pgd/best.pt"))
-    parser.add_argument("--methods", nargs="+", choices=METHODS + ("B2-fixed",), default=list(METHODS),
-                        help="B2-fixed 固定每张图首次抽到的 K 个同类参考，用于对照 B2 的重复抽取")
+    groups = parser.add_mutually_exclusive_group()
+    groups.add_argument("--methods", nargs="+", choices=METHODS + ("B2-fixed",) + POOL_METHODS,
+                        help="指定一个或多个方法。B2-fixed 固定每张图首次抽到的 K 个同类参考")
+    groups.add_argument("--feedback", action="store_true",
+                        help="依次训练半批 PGD 配合 Clean、B2-Random、B2-Hard、Gaussian-Hard")
+    parser.add_argument("--count", type=int, default=4, help="反馈实验中每张图的候选数量")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--seed", type=int, default=3407)
     parser.add_argument("--bank-seed", type=int, default=3407)
@@ -182,7 +253,18 @@ def main():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.set_defaults(download=False, workers=0, lr=2e-4, train_pgd_steps=10, eval_pgd_steps=20)
     args = parser.parse_args()
-    args.output = args.output or Path(f"results/conditional_train_{args.seed}")
+    args.methods = args.methods or list(FEEDBACK if args.feedback else METHODS)
+    feedback_run = any(m in POOL_METHODS for m in args.methods)
+    prefix = "feedback_train" if feedback_run else "conditional_train"
+    args.output = args.output or Path(f"results/{prefix}_{args.seed}")
+    if args.count < 1:
+        parser.error("候选数量必须为正")
+    if feedback_run:
+        # 与首轮配对复核保持一致。遇到不支持的算子直接报告。
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True)
+    args.deterministic = torch.are_deterministic_algorithms_enabled()
     if args.output.exists() or len(set(args.methods)) != len(args.methods):
         parser.error("输出目录已存在或方法重复。请指定新目录并检查 --methods")
     if not (2 <= args.k < args.per_class and args.epochs > 0 and args.batch_size >= 2):
@@ -194,7 +276,7 @@ def main():
     args.split_seed, args.val_size = cfg["split_seed"], cfg["val_size"]
     args.eps, args.pgd_alpha = cfg["eps"], cfg["pgd_alpha"]
     data = cifar10(args, train=True)
-    print(f"正在用 {args.reference} 构建训练参考库与同类近邻表", flush=True)
+    print(f"正在用 {args.reference} 构建训练参考库，实验组 {args.methods}", flush=True)
     train, val, bank = prepare(args, data, teacher)
     del teacher
     config = dict(vars(args), reference_indices=bank[1].tolist(), prepare_seconds=perf_counter()-start)

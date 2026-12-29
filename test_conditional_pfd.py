@@ -10,6 +10,42 @@ from adv_generator.conditional_pfd import (
 
 
 class ConditionalTests(unittest.TestCase):
+    def test_feedback_selection_and_batchnorm(self):
+        from train_conditional import select_hard
+
+        # 两张图的真实标签不同，最大损失位置应分别为 1 和 0。
+        model = torch.nn.Sequential(torch.nn.Flatten(), torch.nn.BatchNorm1d(2),
+                                    torch.nn.Dropout(.5)).train()
+        pool = torch.tensor([[[1., 0.], [0., 1.]], [[1., 0.], [0., 1.]]]).view(2, 2, 2, 1, 1)
+        before = {k: v.clone() for k, v in model.state_dict().items()}
+        picked = select_hard(model, pool, torch.tensor([0, 1]), batch_size=3)
+        torch.testing.assert_close(picked, pool[[0, 1], [1, 0]])
+        self.assertTrue(all(layer.training for layer in model.modules()))
+        self.assertTrue(all(torch.equal(v, before[k]) for k, v in model.state_dict().items()))
+        self.assertFalse(picked.requires_grad)
+
+    def test_feedback_paired_pool(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from train_conditional import FeedbackBatches
+
+        args = SimpleNamespace(seed=3407, device="cpu", k=3, eps=4., scale=1., count=4, batch_size=4)
+        refs = torch.arange(16)
+        bank = (torch.linspace(-.01, .01, 16).view(16, 1, 1, 1), refs, refs.view(2, 8), None)
+        random, hard = [FeedbackBatches(args, m, None, None, bank, None)
+                        for m in ("B2-Random", "B2-Hard")]
+        for obj in (random, hard):
+            obj.count, obj.total = 0, torch.zeros(2)
+        x, idx = torch.full((2, 1, 1, 1), .5), torch.tensor([2, 11])
+        with patch("train_conditional.select_hard", side_effect=lambda m, pool, y, n: pool[:, 0]) as pick:
+            for _ in range(3):
+                chosen = random.augment(x, idx // 8, idx)
+                hard.augment(x, idx // 8, idx)
+                pool = pick.call_args.args[1]
+                # 随机分支的每张结果都应来自同批 Hard 候选。
+                self.assertTrue((pool == chosen[:, None]).flatten(2).all(2).any(1).all())
+                self.assertLessEqual((pool - x[:, None]).abs().max().item(), 4 / 255 + 1e-6)
+
     def test_fixed_random_references(self):
         from types import SimpleNamespace
         from train_conditional import MixedBatches
