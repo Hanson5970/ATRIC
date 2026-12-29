@@ -10,6 +10,39 @@ from adv_generator.conditional_pfd import (
 
 
 class ConditionalTests(unittest.TestCase):
+    def test_fixed_random_references(self):
+        from types import SimpleNamespace
+        from train_conditional import MixedBatches
+
+        args = SimpleNamespace(seed=3407, device="cpu", k=3, eps=4., scale=1.)
+        refs = torch.arange(16)
+        deltas = torch.linspace(-.01, .01, 16).reshape(16, 1, 1, 1)
+        bank = (deltas, refs, refs.reshape(2, 8), torch.full((16, 3), -1))
+
+        def make_batches(method):
+            batches = MixedBatches(args, method, None, None, bank)
+            batches.count, batches.total = 0, torch.zeros(2)
+            return batches
+
+        fixed, fresh = make_batches("B2-fixed"), make_batches("B2")
+        idx = torch.tensor([2, 11])
+        x = torch.full((2, 1, 1, 1), .5)
+        first = fixed.augment(x, idx // 8, idx)
+        self.assertTrue(torch.equal(first, fresh.augment(x, idx // 8, idx)))
+        cached = fixed.fixed_rows[idx].clone()
+        self.assertTrue((cached != idx[:, None]).all())
+        self.assertTrue((cached // 8 == idx[:, None] // 8).all())
+        # 换序后仍跟随原图，系数继续更新。迟到的新图也应和 B2 首次抽取一致。
+        rev = idx.flip(0)
+        second = fixed.augment(x, rev // 8, rev)
+        fresh.augment(x, rev // 8, rev)
+        self.assertTrue(torch.equal(cached, fixed.fixed_rows[idx]))
+        self.assertFalse(torch.equal(first, second.flip(0)))
+        late = torch.tensor([5, 13])
+        self.assertTrue(torch.equal(fixed.augment(x, late // 8, late),
+                                    fresh.augment(x, late // 8, late)))
+        self.assertTrue((bank[-1] == -1).all())
+
     def test_balanced_training_only(self):
         targets = torch.arange(10).repeat(6)
         train = list(range(10, 60))

@@ -1,4 +1,4 @@
-"""CIFAR-10 半批 PGD 训练。共享冻结参考库，分别从头训练 B1、B2、C1、C2。"""
+"""CIFAR-10 半批 PGD 训练。默认训练 B1、B2、C1、C2，可选 B2-fixed。"""
 
 import argparse
 import csv
@@ -74,12 +74,20 @@ class MixedBatches:
         self.split_rng = torch.Generator().manual_seed(args.seed)
         self.bank_rng = torch.Generator().manual_seed(args.seed + 1)
         self.draw_rng = torch.Generator(device=args.device).manual_seed(args.seed + 2)
+        # 按原图索引缓存首次用于条件增强的同类参考。缓存只属于本次训练，跨轮保留。
+        self.fixed_rows = torch.full_like(self.nearest, -1) if method == "B2-fixed" else None
 
     @torch.no_grad()
     def augment(self, x, labels, indices):
         k, eps = self.args.k, self.args.eps / 255
         if self.method.startswith("B"):
             rows = random_neighbors(self.class_rows, self.refs, labels, indices, k, self.bank_rng)
+            if self.fixed_rows is not None:
+                # 每批仍和 B2 消耗相同的随机数，保证晚些首次出现的图也与 B2 配对。
+                # 仅固定参考图集合，下面的高斯系数每次重抽。
+                unseen = self.fixed_rows[indices, 0] < 0
+                self.fixed_rows[indices[unseen]] = rows[unseen]
+                rows = self.fixed_rows[indices]
         else:
             rows = self.nearest[indices]
         rows = rows.to(x.device)
@@ -160,7 +168,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path("data/cifar10_official"))
     parser.add_argument("--reference", type=Path, default=Path("results/official_pgd/best.pt"))
-    parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
+    parser.add_argument("--methods", nargs="+", choices=METHODS + ("B2-fixed",), default=list(METHODS),
+                        help="B2-fixed 固定每张图首次抽到的 K 个同类参考，用于对照 B2 的重复抽取")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--seed", type=int, default=3407)
     parser.add_argument("--bank-seed", type=int, default=3407)
