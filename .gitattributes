@@ -1,0 +1,2 @@
+# 保证 Windows 编辑后，Linux 仍能直接用 Bash 运行 V2 启动脚本。
+/run_v2.sh text eol=lf

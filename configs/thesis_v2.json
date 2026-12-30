@@ -1,0 +1,243 @@
+{
+  "schema_version": "2.0",
+  "status": "research_plan_only",
+  "project": {
+    "name": "PFD",
+    "snapshot": "e7a47de",
+    "relative_paths": "PFD_repository_root",
+    "output_parent": "results/v2",
+    "overwrite": false
+  },
+  "dataset": {
+    "dataset": "CIFAR-10",
+    "data_root": "data/cifar10_official",
+    "split_seed": 3407,
+    "train_n": 45000,
+    "val_n": 5000,
+    "test_n": 10000,
+    "transform": "ToTensor",
+    "normalization": "in_model",
+    "download": false
+  },
+  "model": {
+    "backbone": "Xception",
+    "num_classes": 10,
+    "probe_checkpoint": "results/official_pgd-clean/best.pt",
+    "teacher_checkpoint": "results/official_pgd/best.pt",
+    "teacher_check_separate": true
+  },
+  "attack": {
+    "norm": "Linf",
+    "eps_255": 4,
+    "alpha_255": 2,
+    "steps": 10,
+    "loss": "cross_entropy",
+    "targeted": false,
+    "inner_mode": "eval",
+    "project_after_every_step": true,
+    "pixel_range": [
+      0,
+      1
+    ]
+  },
+  "phases": {
+    "smoke": {
+      "split": "val",
+      "indices": "first_n_split_order",
+      "limit": 128,
+      "seed": 3407,
+      "targets": [
+        "probe"
+      ],
+      "order": [
+        "I0_S0",
+        "reuse_I0_for_S1_S2_S3",
+        "I2_S0",
+        "I3_S0"
+      ],
+      "update_model": false
+    },
+    "frozen": {
+      "split": "val",
+      "limit": 5000,
+      "seeds": [
+        3407,
+        3408,
+        3409,
+        3410,
+        3411
+      ],
+      "targets": [
+        "probe",
+        "teacher"
+      ],
+      "update_model": false
+    },
+    "screen": {
+      "epochs": 10,
+      "initial_seed": 3407,
+      "followup_seeds": [
+        3408,
+        3409
+      ],
+      "training_matrix": {
+        "10": [
+          "I5",
+          "S0"
+        ],
+        "11": [
+          "I5",
+          "S3"
+        ],
+        "00": [
+          "I0",
+          "S0"
+        ],
+        "01": [
+          "I0",
+          "S3"
+        ]
+      }
+    },
+    "final": {
+      "require_frozen_methods": true,
+      "split": "test",
+      "limit": 10000,
+      "pgd_steps": 50,
+      "pgd_restarts": 5,
+      "pgd_alpha_255": 2,
+      "autoattack": "standard"
+    }
+  },
+  "initialization": {
+    "first": [
+      "I0",
+      "I2",
+      "I3"
+    ],
+    "later": [
+      "I1",
+      "I4",
+      "I5"
+    ],
+    "steps_to_record": [
+      0,
+      1,
+      3,
+      5,
+      10
+    ],
+    "methods": {
+      "I0": "uniform",
+      "I1": "global_full_covariance",
+      "I2": "class_diagonal",
+      "I3": "class_full_covariance",
+      "I4": "class_mean_rho",
+      "I5": "class_own_rho"
+    },
+    "bank": {
+      "attack": "FGSM",
+      "use_signed_actual_delta": true,
+      "only_train_split": true,
+      "seed": 3407,
+      "per_class": 100,
+      "generation_per_class": 64,
+      "calibration_per_class": 36,
+      "exclude_query_by_dataset_index": true,
+      "replacement": false
+    },
+    "k": 16,
+    "covariance_divisor": "K",
+    "calibration": {
+      "split_seed": 3407,
+      "blocks": 2,
+      "block_size": 16,
+      "repetitions": 8,
+      "disjoint_within_repeat": true,
+      "empty_denominator_rho": 0
+    },
+    "primary_frozen_measure": "paired_mean_ce_at_step10_on_clean_correct"
+  },
+  "spatial": {
+    "first": [
+      "S1",
+      "S2",
+      "S3"
+    ],
+    "init": "I0",
+    "methods": {
+      "S0": "off",
+      "S1": "random_per_pair",
+      "S2": "first_gradient_abs_sum",
+      "S3": "late_minus_early",
+      "S4": "S3_mean_loss"
+    },
+    "grid": [
+      4,
+      4
+    ],
+    "block_px": [
+      8,
+      8
+    ],
+    "update_indices_zero_based": {
+      "early": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "late": [
+        5,
+        6,
+        7,
+        8,
+        9
+      ]
+    },
+    "pair_order": "ascending_final_block_energy",
+    "tie": "seeded_coin_per_pair",
+    "degenerate_fallback": "S1",
+    "mask_only_delta": true,
+    "renormalize_local": false,
+    "diagnose_all_images": true,
+    "primary_frozen_measure": "either_local_misclassified_given_clean_and_full_correct",
+    "train_local_fraction": 0.25,
+    "loss_weight": 0.25,
+    "pair_reduction": "max_except_S4",
+    "train_forward": "concat_full_and_local"
+  },
+  "screen_train": {
+    "batch_size": 64,
+    "drop_last": true,
+    "optimizer": "Adam",
+    "lr": 0.0002,
+    "weight_decay": 0.000005,
+    "workers": 0,
+    "start_from_scratch": true,
+    "full_pgd_fraction": 1
+  },
+  "development": {
+    "select": "earliest_max_val_pgd20",
+    "tail_epochs": 5,
+    "eval_seed": 3407,
+    "pgd_steps": 20,
+    "pgd_alpha_255": 2,
+    "mifgsm_steps": 10,
+    "mifgsm_alpha_255": 0.4,
+    "mifgsm_decay": 1,
+    "primary": "mean(clean_ok & pgd20_ok & mifgsm10_ok)",
+    "secondary_regions": [
+      "top_half",
+      "bottom_half",
+      "left_half",
+      "right_half"
+    ]
+  },
+  "advisory_only": {
+    "min_paired_direction_agreement_of_five": 4,
+    "joint_gain_pp": 0.5,
+    "max_clean_drop_pp": 1
+  }
+}
